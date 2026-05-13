@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 int boot_place_kernel_in_memory(void *elf_buffer, size_t elf_size,
                                 void **kernel_base, void **entry_point)
@@ -18,6 +19,9 @@ int boot_place_kernel_in_memory(void *elf_buffer, size_t elf_size,
     uint16_t i;
     void *min_base = (void *)-1;
     void *max_end = (void *)0;
+    size_t total_size;
+    void *kernel_mem;
+    uint64_t load_bias;
 
     /* Проверка входных параметров */
     if (!elf_buffer || elf_size < sizeof(Elf64_Ehdr) || !kernel_base || !entry_point) {
@@ -35,31 +39,31 @@ int boot_place_kernel_in_memory(void *elf_buffer, size_t elf_size,
 
     /* 1. Проверка сигнатуры ELF */
     if (!is_elf64(ehdr->e_ident)) {
-        return -1;  /* Неверная сигнатура или не ELF64 */
+        return -1;
     }
 
-    /* 2. Проверка порядка байт (little-endian для x86-64) */
+    /* 2. Проверка порядка байт */
     if (ehdr->e_ident[EI_DATA] != ELFDATA2LSB) {
-        return -1;  /* Ожидаем little-endian */
+        return -1;
     }
 
     /* 3. Проверяем, что это исполняемый файл */
     if (ehdr->e_type != ET_EXEC) {
-        return -1;  /* Только исполняемые файлы */
+        return -1;
     }
 
     /* 4. Проверяем архитектуру */
     if (ehdr->e_machine != EM_X86_64) {
-        return -1;  /* Только x86-64 */
+        return -1;
     }
 
     /* 5. Проверяем корректность program headers */
     if (ehdr->e_phoff == 0 || ehdr->e_phnum == 0) {
-        return -1;  /* Нет program headers */
+        return -1;
     }
 
     if (ehdr->e_phentsize != sizeof(Elf64_Phdr)) {
-        return -1;  /* Неверный размер program header */
+        return -1;
     }
 
     /* 6. Проверяем, что таблица program headers помещается в buffer */
@@ -70,66 +74,74 @@ int boot_place_kernel_in_memory(void *elf_buffer, size_t elf_size,
     /* Получаем указатель на таблицу program headers */
     phdr = (Elf64_Phdr *)(buffer + ehdr->e_phoff);
 
-    /* 7. Обрабатываем каждый PT_LOAD сегмент */
+    /* 7. Первый проход: находим минимальный и максимальный адреса */
     for (i = 0; i < ehdr->e_phnum; i++) {
-        unsigned char *src;
-        unsigned char *dst;
-        size_t filesz, memsz;
-        uint64_t vaddr, paddr, align;
-
-        /* Пропускаем не PT_LOAD сегменты */
         if (phdr[i].p_type != PT_LOAD) {
             continue;
         }
 
-        vaddr = phdr[i].p_vaddr;
-        paddr = phdr[i].p_paddr;
+        if ((void *)phdr[i].p_vaddr < min_base) {
+            min_base = (void *)phdr[i].p_vaddr;
+        }
+        if ((void *)(phdr[i].p_vaddr + phdr[i].p_memsz) > max_end) {
+            max_end = (void *)(phdr[i].p_vaddr + phdr[i].p_memsz);
+        }
+    }
+
+    /* 8. Проверяем, что нашли хотя бы один PT_LOAD сегмент */
+    if (min_base == (void *)-1) {
+        return -1;
+    }
+
+    /* 9. Вычисляем общий размер и смещение (bias) */
+    total_size = (size_t)((unsigned char *)max_end - (unsigned char *)min_base);
+    load_bias = (uint64_t)min_base;
+
+    /* 10. Выделяем память под ядро */
+    kernel_mem = malloc(total_size);
+    if (!kernel_mem) {
+        return -1;
+    }
+
+    /* Обнуляем всю выделенную область */
+    memset(kernel_mem, 0, total_size);
+
+    /* 11. Второй проход: копируем сегменты */
+    for (i = 0; i < ehdr->e_phnum; i++) {
+        unsigned char *src;
+        unsigned char *dst;
+        size_t filesz, memsz;
+
+        if (phdr[i].p_type != PT_LOAD) {
+            continue;
+        }
+
+        /* Проверяем корректность смещений */
+        if (phdr[i].p_offset + phdr[i].p_filesz > elf_size) {
+            free(kernel_mem);
+            return -1;
+        }
+
+        /* Копируем со смещением относительно load_bias */
+        src = buffer + phdr[i].p_offset;
+        dst = (unsigned char *)kernel_mem + (phdr[i].p_vaddr - load_bias);
         filesz = phdr[i].p_filesz;
         memsz = phdr[i].p_memsz;
-        align = phdr[i].p_align;
 
-        /* 8. Проверяем корректность смещений и размеров */
-        if (phdr[i].p_offset + filesz > elf_size) {
-            return -1;  /* Смещение выходит за пределы файла */
-        }
-
-        /* 9. Проверяем выравнивание (опционально, но рекомендуется) */
-        if (align > 0 && (vaddr % align) != 0) {
-            /* В реальном загрузчике здесь нужно выравнивать адрес */
-            /* Для прототипа просто предупреждаем (можно вернуть ошибку) */
-        }
-
-        /* 10. Копируем данные из файла в память по виртуальному адресу */
-        src = buffer + phdr[i].p_offset;
-        dst = (unsigned char *)vaddr;
-
-        /* Копируем содержимое файла (text и data сегменты) */
+        /* Копируем содержимое файла */
         if (filesz > 0) {
             memcpy(dst, src, filesz);
         }
 
-        /* 11. Обнуляем BSS (разница между memsz и filesz) */
+        /* BSS уже обнулен при memset выше, но если нужно явно: */
         if (memsz > filesz) {
             memset(dst + filesz, 0, memsz - filesz);
         }
-
-        /* 12. Обновляем минимальный и максимальный адреса */
-        if ((void *)vaddr < min_base) {
-            min_base = (void *)vaddr;
-        }
-        if ((void *)(vaddr + memsz) > max_end) {
-            max_end = (void *)(vaddr + memsz);
-        }
     }
 
-    /* 13. Проверяем, что нашли хотя бы один PT_LOAD сегмент */
-    if (min_base == (void *)-1) {
-        return -1;  /* Нет загружаемых сегментов */
-    }
-
-    /* 14. Возвращаем результаты */
-    *kernel_base = min_base;
-    *entry_point = (void *)ehdr->e_entry;
+    /* 12. Возвращаем результаты */
+    *kernel_base = kernel_mem;
+    *entry_point = (void *)((uint64_t)ehdr->e_entry - load_bias + (uint64_t)kernel_mem);
 
     return 0;
 }
